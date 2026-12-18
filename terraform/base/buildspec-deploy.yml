@@ -1,0 +1,40 @@
+# GitHub Actions から IMAGE_URI(ダイジェスト付き)を受け取り、
+# 1. 現行タスク定義のイメージを差し替えて新リビジョンを登録
+# 2. AppSpec を生成して CodeDeploy のデプロイを作成
+# 3. デプロイ完了まで待つ(失敗ならビルドも失敗させ、GitHub 側のジョブを赤くする)
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  build:
+    commands:
+      - set -euo pipefail
+      - 'if [ -z "${IMAGE_URI:-}" ]; then echo "IMAGE_URI が渡されていません"; exit 1; fi'
+      - echo "deploy image ${IMAGE_URI}"
+      - aws ecs describe-task-definition --task-definition "${TASK_FAMILY}" --query taskDefinition > current.json
+      # イメージを差し替え、プレースホルダー用の command を消し、登録に使えない項目を取り除く
+      - >-
+        jq --arg image "${IMAGE_URI}" --arg name "${CONTAINER_NAME}"
+        '(.containerDefinitions[] | select(.name == $name)) |= (.image = $image | del(.command))
+        | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)'
+        current.json > new.json
+      - NEW_TD_ARN=$(aws ecs register-task-definition --cli-input-json file://new.json --query taskDefinition.taskDefinitionArn --output text)
+      - echo "registered ${NEW_TD_ARN}"
+      - >-
+        jq -n --arg td "${NEW_TD_ARN}" --arg name "${CONTAINER_NAME}" --argjson port "${CONTAINER_PORT}"
+        '{version: 0.0, Resources: [{TargetService: {Type: "AWS::ECS::Service", Properties: {TaskDefinition: $td, LoadBalancerInfo: {ContainerName: $name, ContainerPort: $port}}}}]}'
+        > appspec.json
+      - >-
+        jq -n --rawfile content appspec.json
+        '{revisionType: "AppSpecContent", appSpecContent: {content: $content}}'
+        > revision.json
+      - DEPLOYMENT_ID=$(aws deploy create-deployment --application-name "${CODEDEPLOY_APP}" --deployment-group-name "${CODEDEPLOY_GROUP}" --revision file://revision.json --query deploymentId --output text)
+      - echo "CodeDeploy deployment ${DEPLOYMENT_ID}"
+      - |
+        if ! aws deploy wait deployment-successful --deployment-id "${DEPLOYMENT_ID}"; then
+          aws deploy get-deployment --deployment-id "${DEPLOYMENT_ID}" --query 'deploymentInfo.{status:status,error:errorInformation}'
+          exit 1
+        fi
+      - echo "deployment succeeded"
