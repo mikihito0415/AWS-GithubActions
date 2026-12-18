@@ -1,0 +1,143 @@
+# main へのマージで動くデプロイパイプライン。
+#  4. イメージ作成 → ECR に sha-<コミットSHA> で push
+#  5. dev へ自動デプロイ → CodeBuild を起動し、CodeDeploy の Blue/Green 完了まで待つ
+#  6. (人手)CloudShell から結合確認
+#  7. release 環境で承認
+#  8. 同じイメージにリリースタグ release-YYYYMMDD-HHMM を追加
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: sample-app
+
+jobs:
+  build:
+    name: 4. build and push image
+    # セットアップ前(Variables 未設定)はスキップする
+    if: vars.AWS_ACCOUNT_ID != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image-uri: ${{ steps.image.outputs.uri }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/gha-ecr-push
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: app
+          push: true
+          # 単一マニフェストにして、昇格時の put-image を単純にする
+          provenance: false
+          sbom: false
+          build-args: APP_VERSION=${{ github.sha }}
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:sha-${{ github.sha }}
+      - id: image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: echo "uri=${REGISTRY}/${ECR_REPOSITORY}@${DIGEST}" >> "${GITHUB_OUTPUT}"
+
+  deploy-dev:
+    name: 5. deploy to dev
+    needs: build
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/gha-codebuild-start
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: run CodeBuild (CodeDeploy Blue/Green)
+        uses: aws-actions/aws-codebuild-run-build@7e46c3fa1c1f217e26a73712796b1f78938b534b # v1.0.19
+        env:
+          IMAGE_URI: ${{ needs.build.outputs.image-uri }}
+        with:
+          project-name: sample-app-deploy
+          disable-source-override: true
+          disable-github-env-vars: true
+          env-vars-for-codebuild: IMAGE_URI
+      - name: summary for integration check
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          ALB=$(aws elbv2 describe-load-balancers --names sample-app --query 'LoadBalancers[0].DNSName' --output text)
+          {
+            echo "### dev へのデプロイが完了しました"
+            echo ""
+            echo "CloudShell(VPC環境)で次を実行し、\`version\` がこのコミットと一致することを確認してから、release の承認をしてください。"
+            echo ""
+            echo '```bash'
+            echo "curl -s http://${ALB}/"
+            echo '```'
+            echo ""
+            echo "期待する version: \`${SHA}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  promote:
+    name: 8. promote to release tag
+    needs: [build, deploy-dev]
+    runs-on: ubuntu-latest
+    # 7. 承認: release 環境の required reviewers が承認するまでここで止まる
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/gha-ecr-promote
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: add release tag to the same image
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="release-$(TZ=Asia/Tokyo date +%Y%m%d-%H%M)"
+          # 再ビルドせず、dev で動いたイメージと同じマニフェストにタグを追加する
+          MANIFEST=$(aws ecr batch-get-image \
+            --repository-name "${ECR_REPOSITORY}" \
+            --image-ids imageDigest="${DIGEST}" \
+            --query 'images[0].imageManifest' --output text)
+          MEDIA_TYPE=$(aws ecr batch-get-image \
+            --repository-name "${ECR_REPOSITORY}" \
+            --image-ids imageDigest="${DIGEST}" \
+            --query 'images[0].imageManifestMediaType' --output text)
+          aws ecr put-image \
+            --repository-name "${ECR_REPOSITORY}" \
+            --image-tag "${RELEASE_TAG}" \
+            --image-manifest "${MANIFEST}" \
+            --image-manifest-media-type "${MEDIA_TYPE}" \
+            --image-digest "${DIGEST}" > /dev/null
+          aws ecr describe-images --repository-name "${ECR_REPOSITORY}" \
+            --image-ids imageDigest="${DIGEST}" --query 'imageDetails[0].imageTags'
+          {
+            echo "### リリースタグを付けました"
+            echo ""
+            echo "- タグ: \`${RELEASE_TAG}\`"
+            echo "- ダイジェスト: \`${DIGEST}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
