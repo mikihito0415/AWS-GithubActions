@@ -1,9 +1,10 @@
 # main へのマージで動くデプロイパイプライン。
 #  4. イメージ作成 → ECR に sha-<コミットSHA> で push
 #  5. dev へ自動デプロイ → CodeBuild を起動し、CodeDeploy の Blue/Green 完了まで待つ
-#  6. (人手)CloudShell から結合確認
+#  6. (人手)CloudShell から結合確認 → Discord に結合確認依頼を通知
+#     作業者は結果報告 issue(証跡)を作成 → integration-report.yml が承認者に通知
 #  7. release 環境で承認
-#  8. 同じイメージにリリースタグ release-YYYYMMDD-HHMM を追加
+#  8. 同じイメージにリリースタグ release-YYYYMMDD-HHMM を追加 → Discord に完了通知、証跡 issue を閉じる
 name: deploy
 
 on:
@@ -21,6 +22,7 @@ concurrency:
 env:
   AWS_REGION: ${{ vars.AWS_REGION }}
   ECR_REPOSITORY: sample-app
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
 jobs:
   build:
@@ -68,6 +70,8 @@ jobs:
     environment: dev
     permissions:
       id-token: write
+    outputs:
+      alb-dns: ${{ steps.summary.outputs.alb-dns }}
     steps:
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
@@ -83,10 +87,12 @@ jobs:
           disable-github-env-vars: true
           env-vars-for-codebuild: IMAGE_URI
       - name: summary for integration check
+        id: summary
         env:
           SHA: ${{ github.sha }}
         run: |
           ALB=$(aws elbv2 describe-load-balancers --names sample-app --query 'LoadBalancers[0].DNSName' --output text)
+          echo "alb-dns=${ALB}" >> "${GITHUB_OUTPUT}"
           {
             echo "### dev へのデプロイが完了しました"
             echo ""
@@ -99,6 +105,42 @@ jobs:
             echo "期待する version: \`${SHA}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
+  notify-integration:
+    name: 6. notify integration check request
+    needs: [build, deploy-dev]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: post to Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ALB: ${{ needs.deploy-dev.outputs.alb-dns }}
+          SHA: ${{ github.sha }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISCORD_WEBHOOK_URL}" ]; then
+            echo "DISCORD_WEBHOOK_URL が未設定のため通知をスキップします"
+            exit 0
+          fi
+          # 報告フォームを、実行URLとコミットを入れた状態で開くリンク
+          FORM_URL=$(jq -rn --arg base "${REPO_URL}/issues/new" --arg run "${RUN_URL}" --arg sha "${SHA}" \
+            '$base + "?template=integration-result.yml&title=" + ("[結合確認] " + $sha[0:7] | @uri)
+              + "&run_url=" + ($run | @uri) + "&commit=" + ($sha | @uri)')
+          CONTENT=$(cat <<EOT
+          :rocket: **dev へのデプロイが完了しました。結合確認をお願いします**
+          CloudShell(VPC 環境)で次を実行してください。
+          \`\`\`
+          curl -s http://${ALB}/
+          \`\`\`
+          期待する version: \`${SHA}\`
+          結果の報告(証跡): ${FORM_URL}
+          実行画面: ${RUN_URL}
+          EOT
+          )
+          jq -n --arg c "${CONTENT}" '{content: $c, allowed_mentions: {parse: []}}' \
+            | curl -fsS -H 'Content-Type: application/json' -d @- "${DISCORD_WEBHOOK_URL}"
+
   promote:
     name: 8. promote to release tag
     needs: [build, deploy-dev]
@@ -107,17 +149,20 @@ jobs:
     environment: release
     permissions:
       id-token: write
+      issues: write
     steps:
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/gha-ecr-promote
           aws-region: ${{ vars.AWS_REGION }}
       - name: add release tag to the same image
+        id: tag
         env:
           DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
           RELEASE_TAG="release-$(TZ=Asia/Tokyo date +%Y%m%d-%H%M)"
+          echo "release-tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
           # 再ビルドせず、dev で動いたイメージと同じマニフェストにタグを追加する
           MANIFEST=$(aws ecr batch-get-image \
             --repository-name "${ECR_REPOSITORY}" \
@@ -141,3 +186,29 @@ jobs:
             echo "- タグ: \`${RELEASE_TAG}\`"
             echo "- ダイジェスト: \`${DIGEST}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
+      - name: close evidence issue and notify Discord
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RELEASE_TAG: ${{ steps.tag.outputs.release-tag }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          # この実行の証跡 issue(本文に実行URLを含む、開いている integration-result)を探して閉じる
+          ISSUES=$(gh api "repos/${REPO}/issues?labels=integration-result&state=open&per_page=100" \
+            | jq -r --arg re "/actions/runs/${RUN_ID}([^0-9]|$)" '.[] | select((.body // "") | test($re)) | .number')
+          for N in ${ISSUES}; do
+            gh api "repos/${REPO}/issues/${N}/comments" \
+              -f body="承認され、リリースタグ \`${RELEASE_TAG}\` を付けました。実行画面: ${RUN_URL}" > /dev/null
+            gh api -X PATCH "repos/${REPO}/issues/${N}" -f state=closed -f state_reason=completed > /dev/null
+            echo "closed #${N}"
+          done
+          if [ -z "${DISCORD_WEBHOOK_URL}" ]; then
+            echo "DISCORD_WEBHOOK_URL が未設定のため通知をスキップします"
+            exit 0
+          fi
+          CONTENT=":label: **承認されました。リリースタグ \`${RELEASE_TAG}\` を付けました**
+          実行画面: ${RUN_URL}"
+          jq -n --arg c "${CONTENT}" '{content: $c, allowed_mentions: {parse: []}}' \
+            | curl -fsS -H 'Content-Type: application/json' -d @- "${DISCORD_WEBHOOK_URL}"
