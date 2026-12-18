@@ -25,6 +25,8 @@ env:
 jobs:
   build:
     name: 4. build and push image
+    # セットアップ前(Variables 未設定)はスキップする
+    if: vars.AWS_ACCOUNT_ID != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
