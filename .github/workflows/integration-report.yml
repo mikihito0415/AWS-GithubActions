@@ -1,0 +1,75 @@
+# 結合確認の結果報告(integration-result ラベルの issue)が作られたら、
+# 証跡の URL と承認画面の URL を付けて、Discord で承認者に承認を依頼する。
+name: integration-report
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  notify-approver:
+    name: notify approver
+    # 公開リポジトリなので、リポジトリの協力者が作った報告だけを扱う
+    if: >-
+      contains(github.event.issue.labels.*.name, 'integration-result') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association)
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: read the report and post to Discord
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          APPROVER_MENTION: ${{ vars.DISCORD_APPROVER_MENTION }}
+        run: |
+          set -euo pipefail
+          # issue フォームの本文は「### 見出し」の次の段落が値になる
+          field() {
+            printf '%s\n' "${ISSUE_BODY}" | tr -d '\r' | awk -v h="### $1" '
+              $0 == h { found = 1; next }
+              found && /^### / { exit }
+              found && NF { print; exit }'
+          }
+          RUN=$(field "対象の実行URL" | tr -d '[:space:]')
+          SHA=$(field "期待する version(コミット SHA)" | tr -d '[:space:]')
+          RESULT=$(field "結果" | tr -d '[:space:]')
+
+          # 入力をそのまま Discord に流さないよう、形式を確かめる
+          if ! printf '%s' "${RUN}" | grep -Eq "^${REPO_URL}/actions/runs/[0-9]+(/attempts/[0-9]+)?/?$"; then
+            gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
+              -f body="対象の実行URLが、このリポジトリの Actions の実行画面の URL ではないため、承認者に通知していません。URL を直して、もう一度報告を作成してください。" > /dev/null
+            exit 1
+          fi
+          printf '%s' "${SHA}" | grep -Eq '^[0-9a-f]{7,40}$' || SHA="(不明)"
+          case "${RESULT}" in
+            OK) HEAD=":white_check_mark: **結合確認 OK。release の承認をお願いします**"
+                ACTION="証跡を確認して、実行画面の「Review deployments」から release を承認してください。" ;;
+            NG) HEAD=":x: **結合確認 NG**"
+                ACTION="証跡を確認して、実行画面の「Review deployments」から Reject してください。" ;;
+            *)  echo "結果が OK/NG ではありません: ${RESULT}"; exit 1 ;;
+          esac
+
+          gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
+            -f body="承認者に通知しました。承認画面: ${RUN}" > /dev/null
+
+          if [ -z "${DISCORD_WEBHOOK_URL}" ]; then
+            echo "DISCORD_WEBHOOK_URL が未設定のため通知をスキップします"
+            exit 0
+          fi
+          CONTENT="${APPROVER_MENTION:+${APPROVER_MENTION} }${HEAD}
+          報告者: ${AUTHOR} / version: \`${SHA}\`
+          証跡: ${ISSUE_URL}
+          承認画面: ${RUN}
+          ${ACTION}"
+          # メンションは承認者の指定だけを有効にし、@everyone などは無効にする
+          jq -n --arg c "${CONTENT}" '{content: $c, allowed_mentions: {parse: ["users", "roles"]}}' \
+            | curl -fsS -H 'Content-Type: application/json' -d @- "${DISCORD_WEBHOOK_URL}"
