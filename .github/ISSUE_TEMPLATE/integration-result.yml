@@ -1,0 +1,48 @@
+# 結合確認の結果報告。この issue が承認者に渡す「証跡」になる。
+# Discord の結合確認依頼のリンクから開くと、実行URLとコミットが入った状態で開く。
+name: 結合確認の結果報告
+description: dev 環境の結合確認(CloudShell からの curl)の結果を、証跡として承認者に報告します
+title: "[結合確認] "
+labels: ["integration-result"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        CloudShell(VPC 環境)で curl を実行した結果を記入してください。
+        作成すると Discord で承認者に通知されます。
+  - type: input
+    id: run_url
+    attributes:
+      label: 対象の実行URL
+      description: deploy ワークフローの実行画面の URL(承認する実行)
+      placeholder: https://github.com/OWNER/REPO/actions/runs/123456789
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: 期待する version(コミット SHA)
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: 結果
+      options:
+        - OK
+        - NG
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: curl の出力
+      description: 実行したコマンドと出力をそのまま貼り付けてください
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: スクリーンショット・補足
+      description: CloudShell の画面などを貼り付けてください(ドラッグ&ドロップで添付できます)
